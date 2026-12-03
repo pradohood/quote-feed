@@ -6,10 +6,11 @@ import datetime
 import textwrap
 import traceback
 
+import requests
 from groq import Groq
 from PIL import Image, ImageDraw, ImageFont
 
-SCRIPT_VERSION = "v9-kid-history"
+SCRIPT_VERSION = "v11-dated-history"
 print(f"=== generate_daily.py {SCRIPT_VERSION} ===", flush=True)
 
 # --- CONFIGURATION ---
@@ -102,13 +103,6 @@ KID_SYSTEM = (
 HISTORY_SYSTEM = (
     "You pick historical facts for children aged 6 to 12.\n"
     "\n"
-    "GOOD topics — things this age group already cares about:\n"
-    "space and astronauts, dinosaurs and fossils, animals and zoos, "
-    "video games, cartoons, toys and theme parks, candy and food inventions, "
-    "sports records, rollercoasters, LEGO, robots, world records, "
-    "kids' books and movies, inventions they use every day "
-    "(bikes, ice cream, crayons, the internet).\n"
-    "\n"
     "AVOID: wars, battles, treaties, elections, politics, disasters, "
     "anyone dying, and anything frightening.\n"
     "\n"
@@ -122,23 +116,102 @@ HISTORY_SYSTEM = (
     "Under 180 characters. Output ONLY the fact — no intro, no quotation marks."
 )
 
+# Rotated per run so the model isn't primed toward the same answer every day
+history_topics = [
+    "space and astronauts", "dinosaurs and fossils", "animals and zoos",
+    "video games", "cartoons and animation", "toys and board games",
+    "theme parks and rollercoasters", "candy and food inventions",
+    "sports records", "robots and gadgets", "world records",
+    "kids' books", "movies kids love", "music and instruments",
+    "trains, planes and boats", "everyday inventions (bikes, crayons, zippers)",
+    "the ocean and deep-sea exploration", "weird weather and nature",
+    "famous buildings and bridges", "explorers and expeditions",
+    "science experiments and discoveries", "computers and the internet",
+]
 
-def get_history_fact():
-    today_str = now_pht().strftime("%B %d")
+
+# Events mentioning any of these are skipped as unsuitable for young kids
+UNSUITABLE = (
+    "war", "battle", "killed", "kill", "death", "died", "dies", "dead",
+    "execut", "massacre", "murder", "assassin", "bomb", "invad", "troops",
+    "siege", "genocide", "shot", "shoot", "crash", "earthquake", "hurricane",
+    "disaster", "famine", "epidemic", "slave", "riot", "attack", "terror",
+    "wounded", "casualt", "coup", "rebellion", "revolt", "nazi", "holocaust",
+)
+
+WIKI_URL = "https://en.wikipedia.org/api/rest_v1/feed/onthisday/events/{m}/{d}"
+WIKI_HEADERS = {
+    "User-Agent": "eink-daily/1.0 (https://github.com/pradohood/quote-feed)",
+    "Accept": "application/json",
+}
+
+REWRITE_SYSTEM = (
+    "You rewrite a historical fact so a child aged 6 to 12 enjoys reading it.\n"
+    "\n"
+    "RULES:\n"
+    "- Use ONLY the information given. Never add facts, names or numbers.\n"
+    "- Keep the year exactly as given.\n"
+    "- Short words, one or two sentences, under 170 characters.\n"
+    "- Lead with the interesting part.\n"
+    "- Output ONLY the rewritten fact. No intro, no quotation marks."
+)
+
+
+def fetch_dated_event():
+    """Get a real event for today's date from Wikipedia. Returns text or None."""
+    now = now_pht()
+    url = WIKI_URL.format(m=now.month, d=now.day)
+    try:
+        print(f"  Fetching dated events for {now.month}/{now.day}...", flush=True)
+        r = requests.get(url, headers=WIKI_HEADERS, timeout=20)
+        print(f"  Wikipedia HTTP {r.status_code}", flush=True)
+        r.raise_for_status()
+        events = r.json().get("events", [])
+    except Exception as e:
+        print(f"  Dated source unavailable: {type(e).__name__}: {e}", flush=True)
+        return None
+
+    if not events:
+        print("  Dated source returned no events.", flush=True)
+        return None
+
+    suitable = [
+        e for e in events
+        if e.get("text") and e.get("year")
+        and not any(w in e["text"].lower() for w in UNSUITABLE)
+    ]
+    print(f"  {len(events)} events, {len(suitable)} suitable for kids.", flush=True)
+    if not suitable:
+        return None
+
+    e = random.choice(suitable)
+    return f"In {e['year']}, {e['text']}"
+
+
+def get_history_card():
+    """Returns (title, text). Title reflects where the fact came from."""
+    raw = fetch_dated_event()
+
+    if raw:
+        print(f"  Real event: {raw[:70]}...", flush=True)
+        rewritten = call_model(SMART_MODEL, REWRITE_SYSTEM, raw, max_tokens=4000)
+        if not rewritten:
+            rewritten = call_model(FAST_MODEL, REWRITE_SYSTEM, raw, max_tokens=4000)
+        # Even if rewriting fails, the raw fact is true and dated — use it
+        return "ON THIS DAY", (rewritten or raw)
+
+    # No verified dated event. Do NOT claim "on this day" for a model-recalled
+    # fact: retitle the card so it stays truthful.
+    topic = random.choice(history_topics)
+    print(f"  No dated event. Falling back to DID YOU KNOW ({topic}).", flush=True)
     user_prompt = (
-        f"Today is {today_str}. Tell me one fun thing that happened on this day "
-        "in history that a kid would think is cool. "
-        "If nothing good comes to mind for this exact date, pick a fun moment "
-        "from history instead — do not say which date it was."
+        f"Tell me one fun moment from the history of {topic} that a kid "
+        "would think is cool. Do not mention a specific date."
     )
-    # 120b reasons heavily on this prompt, so give it far more room
-    print(f"  Asking {SMART_MODEL} for history fact...", flush=True)
     text = call_model(SMART_MODEL, HISTORY_SYSTEM, user_prompt, max_tokens=4000)
-    if text:
-        return text
-
-    print(f"  Falling back to {FAST_MODEL} for history...", flush=True)
-    return call_model(FAST_MODEL, HISTORY_SYSTEM, user_prompt, max_tokens=4000)
+    if not text:
+        text = call_model(FAST_MODEL, HISTORY_SYSTEM, user_prompt, max_tokens=4000)
+    return "DID YOU KNOW", text
 
 
 def create_png(title, text, filename):
@@ -194,9 +267,10 @@ affirm_topics = [
 
 tasks = {
     "history.png": {
-        "title": "ON THIS DAY",
-        "prompt": None,  # handled by get_history_fact
-        "backup": "On this day: The world kept spinning!",
+        # Title is decided at runtime by get_history_card()
+        "title": "DID YOU KNOW",
+        "prompt": None,
+        "backup": "Honey never spoils. Jars buried 3,000 years ago are still good!",
     },
     "animal.png": {
         "title": "ANIMAL FACT",
@@ -220,8 +294,10 @@ failures = 0
 for filename, data in tasks.items():
     print(f"\n--- Generating {filename} ---", flush=True)
 
+    title = data["title"]
+
     if filename == "history.png":
-        content = get_history_fact()
+        title, content = get_history_card()
     else:
         content = get_content_safe(KID_SYSTEM, data["prompt"])
 
@@ -229,8 +305,11 @@ for filename, data in tasks.items():
         failures += 1
         print("  Falling back to backup text.", flush=True)
         content = data["backup"]
+        if filename == "history.png":
+            # Backup text is undated, so never title it "ON THIS DAY"
+            title = "DID YOU KNOW"
 
-    create_png(data["title"], content, filename)
+    create_png(title, content, filename)
     time.sleep(2)
 
 print(f"\nDone. {len(tasks) - failures}/{len(tasks)} cards used live content.", flush=True)
